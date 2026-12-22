@@ -1,7 +1,14 @@
 package com.example.aiapp
 
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -15,12 +22,18 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
+
+    private var lastSavedUri: Uri? = null
+    private var lastSavedMime: String = "text/html"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,8 +62,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val promptInput = EditText(this).apply {
-            hint = "Напиши запрос..."
+            hint = "Напиши запрос (например: сделай калькулятор на одной странице)"
             minLines = 3
+        }
+
+        val buttonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
         }
 
         val sendBtn = Button(this).apply {
@@ -60,6 +77,15 @@ class MainActivity : AppCompatActivity() {
         val clearBtn = Button(this).apply {
             text = "Очистить"
         }
+
+        val openFileBtn = Button(this).apply {
+            text = "Открыть файл"
+            isEnabled = false
+        }
+
+        buttonsRow.addView(sendBtn)
+        buttonsRow.addView(clearBtn)
+        buttonsRow.addView(openFileBtn)
 
         val outputView = TextView(this).apply {
             text = "Ответ появится здесь"
@@ -71,8 +97,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(baseUrlInput)
         root.addView(modelInput)
         root.addView(promptInput)
-        root.addView(sendBtn)
-        root.addView(clearBtn)
+        root.addView(buttonsRow)
         root.addView(outputView)
 
         scroll.addView(root)
@@ -81,6 +106,19 @@ class MainActivity : AppCompatActivity() {
         clearBtn.setOnClickListener {
             promptInput.setText("")
             outputView.text = "Ответ появится здесь"
+            lastSavedUri = null
+            openFileBtn.isEnabled = false
+        }
+
+        openFileBtn.setOnClickListener {
+            val uri = lastSavedUri ?: return@setOnClickListener
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, lastSavedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching { startActivity(intent) }.onFailure {
+                outputView.text = "${outputView.text}\n\nНе удалось открыть файл: ${it.message}"
+            }
         }
 
         sendBtn.setOnClickListener {
@@ -102,14 +140,106 @@ class MainActivity : AppCompatActivity() {
 
             outputView.text = "Загрузка..."
             sendBtn.isEnabled = false
+            openFileBtn.isEnabled = false
+            lastSavedUri = null
 
             lifecycleScope.launch {
                 val result = requestChatCompletion(baseUrl, apiKey, model, prompt)
-                outputView.text = result
+                val extracted = extractFileSpec(result)
+
+                if (extracted != null) {
+                    val (fileName, fileContent) = extracted
+                    val saved = saveToDownloads(fileName, fileContent)
+                    if (saved != null) {
+                        lastSavedUri = saved.uri
+                        lastSavedMime = saved.mimeType
+                        openFileBtn.isEnabled = true
+                        outputView.text = "Сохранён файл: Download/${saved.displayName}\n\n$result"
+                    } else {
+                        outputView.text = "Не удалось сохранить файл $fileName\n\n$result"
+                    }
+                } else {
+                    outputView.text = result
+                }
+
                 sendBtn.isEnabled = true
             }
         }
     }
+
+    private data class SavedFileInfo(
+        val uri: Uri,
+        val displayName: String,
+        val mimeType: String
+    )
+
+    private fun extractFileSpec(text: String): Pair<String, String>? {
+        val markerRegex = Regex(
+            pattern = """(?ms)^\s*FILE:\s*([^\r\n]+)\s*\r?\n(?:```[a-zA-Z0-9_-]*\s*\r?\n)?(.*?)(?:\r?\n```|\z)"""
+        )
+        val match = markerRegex.find(text) ?: return null
+        val rawName = match.groupValues[1].trim()
+        val content = match.groupValues[2].trimEnd()
+        if (rawName.isEmpty() || content.isEmpty()) return null
+        return sanitizeFileName(rawName) to content
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
+            .trim('.')
+        return if (base.isEmpty()) "output.html" else base
+    }
+
+    private fun guessMimeType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (ext == "html" || ext == "htm") return "text/html"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "text/plain"
+    }
+
+    private suspend fun saveToDownloads(fileName: String, content: String): SavedFileInfo? =
+        withContext(Dispatchers.IO) {
+            val mime = guessMimeType(fileName)
+            val bytes = content.toByteArray(Charsets.UTF_8)
+
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, mime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+
+                    val resolver = contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@withContext null
+
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: return@withContext null
+
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+
+                    SavedFileInfo(uri, fileName, mime)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!dir.exists() && !dir.mkdirs()) return@withContext null
+                    val file = File(dir, fileName)
+                    FileOutputStream(file).use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    }
+                    SavedFileInfo(Uri.fromFile(file), file.name, mime)
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
 
     private suspend fun requestChatCompletion(
         baseUrl: String,
@@ -135,11 +265,16 @@ class MainActivity : AppCompatActivity() {
                 setRequestProperty("Authorization", "Bearer $apiKey")
             }
 
-            val messages = JSONArray().put(
-                JSONObject()
-                    .put("role", "user")
-                    .put("content", prompt)
-            )
+            val systemPrompt =
+                "Если пользователь просит создать файл, сайт или код страницы, верни его в формате:\n" +
+                    "FILE: calculator.html\n" +
+                    "<!DOCTYPE html>...\n" +
+                    "без лишних пояснений внутри блока файла."
+
+            val messages = JSONArray()
+                .put(JSONObject().put("role", "system").put("content", systemPrompt))
+                .put(JSONObject().put("role", "user").put("content", prompt))
+
             val payload = JSONObject()
                 .put("model", model)
                 .put("messages", messages)
