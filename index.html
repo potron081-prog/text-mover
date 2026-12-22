@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Перенос текста</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 24px auto; padding: 0 16px; background: #111; color: #eee; }
+    textarea { width: 100%; height: 130px; margin: 8px 0; padding: 10px; border-radius: 8px; background: #1d1d1d; color: #fff; border: 1px solid #333; box-sizing: border-box; }
+    button { padding: 10px 16px; border-radius: 8px; border: 0; background: #4f46e5; color: #fff; font-size: 15px; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <h2>Перенос текста</h2>
+  <textarea id="src" placeholder="Вставь или напиши текст..."></textarea>
+  <div>
+    <button onclick="moveText()">Перенести</button>
+    <button onclick="copyDst()">Копировать результат</button>
+  </div>
+  <textarea id="dst" placeholder="Сюда перенесётся текст..."></textarea>
+  <script>
+    function moveText() {
+      const src = document.getElementById("src");
+      const dst = document.getElementById("dst");
+      dst.value = src.value;
+      src.value = "";
+    }
+    async function copyDst() {
+      const dst = document.getElementById("dst");
+      if (dst.value) await navigator.clipboard.writeText(dst.value);
+    }
+  </script>
+</body>
+</html>
